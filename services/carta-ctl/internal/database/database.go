@@ -25,13 +25,13 @@ import (
 //go:embed schemas/preferences_schema_2.json
 //go:embed schemas/layout_schema_2.json
 //go:embed schemas/snippet_schema_1.json
-//go:embed schemas/workspace_schema_1.json
+//go:embed schemas/workspace_schema_2.json
 var schemaFiles embed.FS
 
 const PREFERENCE_SCHEMA_VERSION = 2
 const LAYOUT_SCHEMA_VERSION = 2
 const SNIPPET_SCHEMA_VERSION = 1
-const WORKSPACE_SCHEMA_VERSION = 0
+const WORKSPACE_SCHEMA_VERSION = 2
 
 func loadSchema(c *jsonschema.Compiler, path string) (*jsonschema.Schema, error) {
 	f, err := schemaFiles.Open(path)
@@ -146,7 +146,7 @@ func (h *DbConfig) InitDb() {
 		slog.Error("Error loading snippet schema", "err", err)
 		os.Exit(-1)
 	}
-	h.WorkspaceSchema, err = loadSchema(c, "schemas/workspace_schema_1.json")
+	h.WorkspaceSchema, err = loadSchema(c, "schemas/workspace_schema_2.json")
 	if err != nil {
 		slog.Error("Error loading workspace schema", "err", err)
 		os.Exit(-1)
@@ -800,7 +800,7 @@ func (h *DbConfig) handleGetWorkspaceByKey(w http.ResponseWriter, r *http.Reques
 		}
 
 		// Validate
-		if err := h.PrefSchema.Validate(workspace); err != nil {
+		if err := h.WorkspaceSchema.Validate(workspace); err != nil {
 			slog.Warn("Stored workspace failed validation", "key", key, "err", err)
 			// Proceed anyway
 		}
@@ -883,7 +883,7 @@ func (h *DbConfig) handleGetWorkspaceByName(w http.ResponseWriter, r *http.Reque
 		}
 
 		// Validate
-		if err := h.PrefSchema.Validate(workspace); err != nil {
+		if err := h.WorkspaceSchema.Validate(workspace); err != nil {
 			slog.Warn("Stored workspace failed validation", "name", name, "username", user, "err", err)
 			// Proceed anyway
 		}
