@@ -169,7 +169,7 @@ func TestWorkerLost_OnlyUnregistersItself(t *testing.T) {
 	old, _ := s.getFileWorker(0)
 	replacement := newTestWorker(s, 0)
 	if _, err := s.setFileWorker(0, replacement); err != nil {
-		t.Fatal(err)
+		t.Fatalf("register replacement worker: %v", err)
 	}
 
 	s.workerLost(old)
