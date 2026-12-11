@@ -32,7 +32,9 @@ func newSessionWithFiles(fileIds ...int32) *Session {
 	s := newTestSession()
 	s.sharedWorker = newSessionWorker(s, nil, 0)
 	for _, id := range fileIds {
-		s.setFileWorker(id, newTestWorker(s, id))
+		if _, err := s.setFileWorker(id, newTestWorker(s, id)); err != nil {
+			panic(err)
+		}
 	}
 	return s
 }
@@ -166,7 +168,9 @@ func TestWorkerLost_OnlyUnregistersItself(t *testing.T) {
 	s := newSessionWithFiles(0)
 	old, _ := s.getFileWorker(0)
 	replacement := newTestWorker(s, 0)
-	s.setFileWorker(0, replacement)
+	if _, err := s.setFileWorker(0, replacement); err != nil {
+		t.Fatal(err)
+	}
 
 	s.workerLost(old)
 
