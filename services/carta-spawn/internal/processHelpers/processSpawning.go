@@ -47,9 +47,10 @@ func parsePortFromLine(line string) (int, bool) {
 // started at spawn time, so callers signal it and wait rather than calling
 // Wait themselves.
 type Worker struct {
-	cmd    *exec.Cmd
-	Port   int
-	exited chan struct{}
+	cmd      *exec.Cmd
+	Port     int
+	Username string
+	exited   chan struct{}
 }
 
 // lineWriter forwards everything written to it while calling onLine for each
@@ -145,6 +146,10 @@ func workerArgs(cfg config.SpawnerConfig, username string, usr *user.User) ([]st
 	return args, nil
 }
 
+// StopGrace is how long a worker gets to exit after SIGTERM before it is
+// force-killed.
+const StopGrace = 5 * time.Second
+
 // SpawnWorker starts a new worker process and waits until it logs that it is
 // listening, returning the port it reported.
 func SpawnWorker(ctx context.Context, cfg config.SpawnerConfig, username string) (*Worker, error) {
@@ -172,7 +177,7 @@ func SpawnWorker(ctx context.Context, cfg config.SpawnerConfig, username string)
 	// pty, which would move the backend into a session of its own.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
-	w := &Worker{cmd: cmd, exited: make(chan struct{})}
+	w := &Worker{cmd: cmd, Username: username, exited: make(chan struct{})}
 	// Cancelling ctx asks the worker's group to exit rather than killing only
 	// the wrapper, which is what the default cancel would do.
 	cmd.Cancel = func() error { return w.Signal(syscall.SIGTERM) }
@@ -191,6 +196,9 @@ func SpawnWorker(ctx context.Context, cfg config.SpawnerConfig, username string)
 	}
 	cmd.Stdout = &lineWriter{out: os.Stdout, onLine: onLine}
 	cmd.Stderr = &lineWriter{out: os.Stderr, onLine: onLine}
+	// Under sudo a SIGKILL ends the wrapper but not the backend, which keeps
+	// the output pipes open, so don't wait on them forever once it has exited.
+	cmd.WaitDelay = 2 * time.Second
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start worker: %w", err)
@@ -209,7 +217,7 @@ func SpawnWorker(ctx context.Context, cfg config.SpawnerConfig, username string)
 	case <-w.exited:
 		return nil, fmt.Errorf("worker exited before it was ready")
 	case <-ctxReady.Done():
-		_ = w.Kill()
+		_ = w.Stop(StopGrace)
 		return nil, fmt.Errorf("worker did not become ready in time: %w", ctxReady.Err())
 	}
 }

@@ -27,10 +27,40 @@ import (
 type workerRegistry struct {
 	mu      sync.Mutex
 	workers map[string]*processHelpers.Worker
+	// perUser counts each user's workers, including ones still starting.
+	perUser map[string]int
 }
 
+// maxWorkersPerUser caps how many backends one user can hold, across all of
+// their sessions, so no one user can exhaust the host.
+const maxWorkersPerUser = 500
+
 func newWorkerRegistry() *workerRegistry {
-	return &workerRegistry{workers: make(map[string]*processHelpers.Worker)}
+	return &workerRegistry{workers: make(map[string]*processHelpers.Worker), perUser: make(map[string]int)}
+}
+
+// reserve takes one of the user's worker slots before a spawn, so concurrent
+// spawns cannot overshoot the cap. It reports false when none are left.
+func (r *workerRegistry) reserve(username string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.perUser[username] >= maxWorkersPerUser {
+		return false
+	}
+	r.perUser[username]++
+	return true
+}
+
+// release gives back a slot taken by reserve, once its worker failed to start
+// or has been stopped.
+func (r *workerRegistry) release(username string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.perUser[username] <= 1 {
+		delete(r.perUser, username)
+		return
+	}
+	r.perUser[username]--
 }
 
 func (r *workerRegistry) add(id string, w *processHelpers.Worker) {
@@ -113,6 +143,11 @@ func main() {
 	logger = helpers.NewLogger("carta-spawn", cfg.LogLevel)
 	slog.SetDefault(logger)
 
+	if cfg.Spawner.RunAsCurrentUser && os.Geteuid() == 0 {
+		slog.Error("run_as_current_user would run every user's backend as root; run the spawner as an unprivileged user")
+		os.Exit(1)
+	}
+
 	// Global context that cancels all spawned processes on SIGINT/SIGTERM
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -140,11 +175,18 @@ func main() {
 			return
 		}
 
+		if !registry.reserve(reqBody.Username) {
+			slog.Warn("User has too many workers", "username", reqBody.Username, "limit", maxWorkersPerUser)
+			httpHelpers.WriteError(w, http.StatusTooManyRequests, fmt.Sprintf("At most %d backends can run for one user", maxWorkersPerUser))
+			return
+		}
+
 		slog.Info("Process started", "username", reqBody.Username)
 
 		worker, err := processHelpers.SpawnWorker(ctx, cfg.Spawner, reqBody.Username)
 		spawnerDuration := time.Since(startTime)
 		if err != nil {
+			registry.release(reqBody.Username)
 			slog.Error("Error spawning worker on free port", "error", err)
 			httpHelpers.WriteError(w, http.StatusInternalServerError, "Error spawning worker")
 			return
@@ -156,9 +198,10 @@ func main() {
 		testWorkerDuration := time.Since(startTime)
 		if err != nil {
 			slog.Error("Error connecting to worker", "error", err)
-			if err := worker.Kill(); err != nil {
-				slog.Error("Error killing worker", "error", err)
+			if err := worker.Stop(processHelpers.StopGrace); err != nil {
+				slog.Error("Error stopping worker", "error", err)
 			}
+			registry.release(reqBody.Username)
 			httpHelpers.WriteError(w, http.StatusInternalServerError, "Error connecting to worker")
 			return
 		}
@@ -224,7 +267,7 @@ func main() {
 		}
 
 		start := time.Now()
-		err := worker.Kill()
+		err := worker.Stop(processHelpers.StopGrace)
 		elapsed := time.Since(start)
 
 		if err != nil {
@@ -234,6 +277,7 @@ func main() {
 			return
 		}
 
+		registry.release(worker.Username)
 		httpHelpers.WriteTimings(w, httpHelpers.Timings{"stop-time": elapsed})
 		httpHelpers.WriteOutput(w, map[string]any{"msg": "Worker stopped"})
 	}))
@@ -260,7 +304,7 @@ func main() {
 		stopping.Add(1)
 		go func() {
 			defer stopping.Done()
-			if err := worker.Stop(5 * time.Second); err != nil {
+			if err := worker.Stop(processHelpers.StopGrace); err != nil {
 				slog.Error("Error stopping worker", "workerId", id, "error", err)
 			}
 		}()
