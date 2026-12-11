@@ -157,7 +157,7 @@ func TestHandleDisconnect_ReapsAllWorkers(t *testing.T) {
 	if !w0.isDone() || !shared.isDone() {
 		t.Fatal("all workers should be shut down on disconnect")
 	}
-	if _, ok := s.setFileWorker(5, newTestWorker(s, 5)); ok {
+	if _, err := s.setFileWorker(5, newTestWorker(s, 5)); err == nil {
 		t.Fatal("registering a worker after disconnect must be refused")
 	}
 }

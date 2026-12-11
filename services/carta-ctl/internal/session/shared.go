@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -55,7 +56,11 @@ func (s *Session) sendToWorker(worker *SessionWorker, eventType cartaDefinitions
 		return fmt.Errorf("no worker available to handle %v", eventType)
 	}
 	slog.Debug("Proxying message from client to worker", "eventType", eventType, "workerName", worker.name)
-	return worker.enqueue(cartaHelpers.PrepareBinaryMessage(bytes, eventType, requestId))
+	err := worker.enqueue(cartaHelpers.PrepareBinaryMessage(bytes, eventType, requestId))
+	if errors.Is(err, errBackendBehind) {
+		s.sendErrorToClient(fmt.Sprintf("A %v request was dropped because its backend is not keeping up.", eventType))
+	}
+	return err
 }
 
 func (s *Session) handleStatusMessage(_ cartaDefinitions.EventType, _ uint32, _ []byte) error {
