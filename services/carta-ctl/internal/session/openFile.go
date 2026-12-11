@@ -19,9 +19,11 @@ func (s *Session) handleOpenFile(_ cartaDefinitions.EventType, requestId uint32,
 	}
 
 	w := newSessionWorker(s, &payload, requestId)
-	displaced, ok := s.setFileWorker(payload.FileId, w)
-	if !ok {
-		return fmt.Errorf("session ended while opening file %d", payload.FileId)
+	displaced, err := s.setFileWorker(payload.FileId, w)
+	if err != nil {
+		s.sendAckToClient(&cartaDefinitions.OpenFileAck{Success: false, FileId: payload.FileId, Message: err.Error()},
+			cartaDefinitions.EventType_OPEN_FILE_ACK, requestId)
+		return fmt.Errorf("cannot open file %d: %w", payload.FileId, err)
 	}
 	if displaced != nil {
 		slog.Warn("Replacing backend for a file that is already open", "fileId", payload.FileId)

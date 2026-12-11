@@ -1,10 +1,10 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
-	"time"
 
 	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/proto"
@@ -15,9 +15,9 @@ import (
 	"github.com/CARTAvis/go-carta/services/carta-ctl/internal/spawnerHelpers"
 )
 
-// sendTimeout bounds how long a message waits for a backend that is not
-// reading its socket, so one backend cannot stall the whole session.
-const sendTimeout = 5 * time.Second
+// errBackendBehind means a backend's queue is full. Senders don't wait for it,
+// since they include the session's read loop and every other file behind it.
+var errBackendBehind = errors.New("backend is not keeping up with its messages")
 
 // SessionWorker proxies one backend process. fileRequest is nil for the
 // session's shared worker. A worker is registered with its session before the
@@ -184,10 +184,8 @@ func (sw *SessionWorker) send(out outbound) error {
 	select {
 	case sw.sendChan <- out:
 		return nil
-	case <-sw.done:
-		return fmt.Errorf("worker %s is shutting down", sw.name)
-	case <-time.After(sendTimeout):
-		return fmt.Errorf("worker %s is not reading its messages", sw.name)
+	default:
+		return fmt.Errorf("worker %s: %w", sw.name, errBackendBehind)
 	}
 }
 

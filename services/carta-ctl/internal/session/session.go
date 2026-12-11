@@ -125,21 +125,28 @@ func (s *Session) takeSharedWorker() *SessionWorker {
 	return w
 }
 
+// maxFileBackends caps the dedicated backends one session can hold, so a
+// client cannot make the host start backends without bound.
+const maxFileBackends = 100
+
 // setFileWorker registers w as the worker for fileId and returns the worker it
-// replaced. It returns ok=false if the session has ended, in which case the
-// caller still owns w.
-func (s *Session) setFileWorker(fileId int32, w *SessionWorker) (displaced *SessionWorker, ok bool) {
+// replaced. It fails if the session has ended or already has maxFileBackends
+// other files open, in which case the caller still owns w.
+func (s *Session) setFileWorker(fileId int32, w *SessionWorker) (displaced *SessionWorker, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed() {
-		return nil, false
+		return nil, fmt.Errorf("session has ended")
 	}
 	if s.fileMap == nil {
 		s.fileMap = make(map[int32]*SessionWorker)
 	}
 	displaced = s.fileMap[fileId]
+	if displaced == nil && len(s.fileMap) >= maxFileBackends {
+		return nil, fmt.Errorf("at most %d files can be open at once", maxFileBackends)
+	}
 	s.fileMap[fileId] = w
-	return displaced, true
+	return displaced, nil
 }
 
 func (s *Session) getFileWorker(fileId int32) (*SessionWorker, bool) {
