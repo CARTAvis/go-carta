@@ -22,14 +22,20 @@ import (
 	"github.com/CARTAvis/go-carta/services/carta-spawn/internal/processHelpers"
 )
 
-// workerRegistry tracks running workers. Handlers run concurrently, so all
+// workerRegistry tracks running and recently exited workers. Handlers run concurrently, so all
 // access goes through the mutex.
 type workerRegistry struct {
 	mu      sync.Mutex
 	workers map[string]*processHelpers.Worker
 	// perUser counts each user's running workers, including ones still starting.
 	perUser map[string]int
+	// exited holds the ids of exited workers still in workers, oldest first.
+	exited []string
 }
+
+// maxExitedWorkers caps how many exited workers stay available for status
+// requests, since nothing DELETEs them if the controller has lost their ids.
+const maxExitedWorkers = 100
 
 // maxWorkersPerUser caps how many backends one user can hold, across all of
 // their sessions, so no one user can exhaust the host.
@@ -76,6 +82,25 @@ func (r *workerRegistry) add(id string, w *processHelpers.Worker) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.workers[id] = w
+	go func() {
+		<-w.Exited()
+		r.retire(id)
+	}()
+}
+
+// retire records that a registered worker has exited, and forgets the oldest
+// exited worker once there are more than maxExitedWorkers.
+func (r *workerRegistry) retire(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.workers[id]; !ok {
+		return
+	}
+	r.exited = append(r.exited, id)
+	if len(r.exited) > maxExitedWorkers {
+		delete(r.workers, r.exited[0])
+		r.exited = r.exited[1:]
+	}
 }
 
 func (r *workerRegistry) get(id string) *processHelpers.Worker {
