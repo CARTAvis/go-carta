@@ -1,6 +1,7 @@
 package processHelpers
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -53,9 +54,13 @@ type Worker struct {
 	exited   chan struct{}
 }
 
+// maxLineBytes caps how much of a line is kept for onLine, so a worker that
+// never writes a newline cannot grow the spawner's memory.
+const maxLineBytes = bufio.MaxScanTokenSize
+
 // lineWriter forwards everything written to it while calling onLine for each
-// complete line. It stands in for a pipe so exec.Cmd owns the plumbing and
-// Wait can be called safely.
+// complete line, cut to maxLineBytes. It stands in for a pipe so exec.Cmd owns
+// the plumbing and Wait can be called safely.
 type lineWriter struct {
 	out    io.Writer
 	onLine func(string)
@@ -70,16 +75,17 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 	if _, err := w.out.Write(p); err != nil {
 		slog.Debug("Failed to forward worker output", "error", err)
 	}
-	w.partial = append(w.partial, p...)
+	rest := p
 	for {
-		i := bytes.IndexByte(w.partial, '\n')
-		if i < 0 {
-			break
+		line, after, found := bytes.Cut(rest, []byte("\n"))
+		w.partial = append(w.partial, line[:min(len(line), maxLineBytes-len(w.partial))]...)
+		if !found {
+			return len(p), nil
 		}
-		w.onLine(string(bytes.TrimRight(w.partial[:i], "\r")))
-		w.partial = w.partial[i+1:]
+		w.onLine(string(bytes.TrimRight(w.partial, "\r")))
+		w.partial = w.partial[:0]
+		rest = after
 	}
-	return len(p), nil
 }
 
 // lookupUser resolves the account the worker will run as. With
@@ -151,7 +157,9 @@ func workerArgs(cfg config.SpawnerConfig, username string, usr *user.User) ([]st
 const StopGrace = 5 * time.Second
 
 // SpawnWorker starts a new worker process and waits until it logs that it is
-// listening, returning the port it reported.
+// listening, returning the port it reported. If the process started but never
+// became ready, the worker is returned along with the error, since it may still
+// be running.
 func SpawnWorker(ctx context.Context, cfg config.SpawnerConfig, username string) (*Worker, error) {
 	usr, err := lookupUser(username, cfg.RunAsCurrentUser)
 	if err != nil {
@@ -215,11 +223,16 @@ func SpawnWorker(ctx context.Context, cfg config.SpawnerConfig, username string)
 		w.Port = port
 		return w, nil
 	case <-w.exited:
-		return nil, fmt.Errorf("worker exited before it was ready")
+		return w, fmt.Errorf("worker exited before it was ready")
 	case <-ctxReady.Done():
 		_ = w.Stop(StopGrace)
-		return nil, fmt.Errorf("worker did not become ready in time: %w", ctxReady.Err())
+		return w, fmt.Errorf("worker did not become ready in time: %w", ctxReady.Err())
 	}
+}
+
+// Exited is closed once the worker process has exited and been reaped.
+func (w *Worker) Exited() <-chan struct{} {
+	return w.exited
 }
 
 // Alive reports whether the worker process is still running.

@@ -27,7 +27,7 @@ import (
 type workerRegistry struct {
 	mu      sync.Mutex
 	workers map[string]*processHelpers.Worker
-	// perUser counts each user's workers, including ones still starting.
+	// perUser counts each user's running workers, including ones still starting.
 	perUser map[string]int
 }
 
@@ -51,8 +51,8 @@ func (r *workerRegistry) reserve(username string) bool {
 	return true
 }
 
-// release gives back a slot taken by reserve, once its worker failed to start
-// or has been stopped.
+// release gives back a slot taken by reserve. Call it directly only if no
+// process was started; otherwise releaseOnExit does it.
 func (r *workerRegistry) release(username string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -61,6 +61,15 @@ func (r *workerRegistry) release(username string) {
 		return
 	}
 	r.perUser[username]--
+}
+
+// releaseOnExit gives back the worker's slot once its process exits, whether it
+// was stopped or exited by itself.
+func (r *workerRegistry) releaseOnExit(w *processHelpers.Worker) {
+	go func() {
+		<-w.Exited()
+		r.release(w.Username)
+	}()
 }
 
 func (r *workerRegistry) add(id string, w *processHelpers.Worker) {
@@ -185,8 +194,12 @@ func main() {
 
 		worker, err := processHelpers.SpawnWorker(ctx, cfg.Spawner, reqBody.Username)
 		spawnerDuration := time.Since(startTime)
-		if err != nil {
+		if worker == nil {
 			registry.release(reqBody.Username)
+		} else {
+			registry.releaseOnExit(worker)
+		}
+		if err != nil {
 			slog.Error("Error spawning worker on free port", "error", err)
 			httpHelpers.WriteError(w, http.StatusInternalServerError, "Error spawning worker")
 			return
@@ -201,7 +214,6 @@ func main() {
 			if err := worker.Stop(processHelpers.StopGrace); err != nil {
 				slog.Error("Error stopping worker", "error", err)
 			}
-			registry.release(reqBody.Username)
 			httpHelpers.WriteError(w, http.StatusInternalServerError, "Error connecting to worker")
 			return
 		}
@@ -277,7 +289,6 @@ func main() {
 			return
 		}
 
-		registry.release(worker.Username)
 		httpHelpers.WriteTimings(w, httpHelpers.Timings{"stop-time": elapsed})
 		httpHelpers.WriteOutput(w, map[string]any{"msg": "Worker stopped"})
 	}))
