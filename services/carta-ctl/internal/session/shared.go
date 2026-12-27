@@ -6,6 +6,8 @@ import (
 	"log/slog"
 
 	"github.com/gorilla/websocket"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/CARTAvis/go-carta/pkg/cartaDefinitions"
 	"github.com/CARTAvis/go-carta/services/carta-ctl/internal/cartaHelpers"
@@ -58,9 +60,56 @@ func (s *Session) sendToWorker(worker *SessionWorker, eventType cartaDefinitions
 	slog.Debug("Proxying message from client to worker", "eventType", eventType, "workerName", worker.name)
 	err := worker.enqueue(cartaHelpers.PrepareBinaryMessage(bytes, eventType, requestId))
 	if errors.Is(err, errBackendBehind) {
-		s.sendErrorToClient(fmt.Sprintf("A %v request was dropped because its backend is not keeping up.", eventType))
+		s.reportDropped(eventType, requestId, bytes)
 	}
 	return err
+}
+
+// replies holds the reply the client awaits for each request that has one. All
+// of them have success and message fields.
+var replies = map[cartaDefinitions.EventType]struct {
+	eventType cartaDefinitions.EventType
+	message   proto.Message
+}{
+	cartaDefinitions.EventType_FILE_LIST_REQUEST:         {cartaDefinitions.EventType_FILE_LIST_RESPONSE, &cartaDefinitions.FileListResponse{}},
+	cartaDefinitions.EventType_FILE_INFO_REQUEST:         {cartaDefinitions.EventType_FILE_INFO_RESPONSE, &cartaDefinitions.FileInfoResponse{}},
+	cartaDefinitions.EventType_OPEN_FILE:                 {cartaDefinitions.EventType_OPEN_FILE_ACK, &cartaDefinitions.OpenFileAck{}},
+	cartaDefinitions.EventType_SAVE_FILE:                 {cartaDefinitions.EventType_SAVE_FILE_ACK, &cartaDefinitions.SaveFileAck{}},
+	cartaDefinitions.EventType_CONCAT_STOKES_FILES:       {cartaDefinitions.EventType_CONCAT_STOKES_FILES_ACK, &cartaDefinitions.ConcatStokesFilesAck{}},
+	cartaDefinitions.EventType_REGION_LIST_REQUEST:       {cartaDefinitions.EventType_REGION_LIST_RESPONSE, &cartaDefinitions.RegionListResponse{}},
+	cartaDefinitions.EventType_REGION_FILE_INFO_REQUEST:  {cartaDefinitions.EventType_REGION_FILE_INFO_RESPONSE, &cartaDefinitions.RegionFileInfoResponse{}},
+	cartaDefinitions.EventType_SET_REGION:                {cartaDefinitions.EventType_SET_REGION_ACK, &cartaDefinitions.SetRegionAck{}},
+	cartaDefinitions.EventType_IMPORT_REGION:             {cartaDefinitions.EventType_IMPORT_REGION_ACK, &cartaDefinitions.ImportRegionAck{}},
+	cartaDefinitions.EventType_EXPORT_REGION:             {cartaDefinitions.EventType_EXPORT_REGION_ACK, &cartaDefinitions.ExportRegionAck{}},
+	cartaDefinitions.EventType_CATALOG_LIST_REQUEST:      {cartaDefinitions.EventType_CATALOG_LIST_RESPONSE, &cartaDefinitions.CatalogListResponse{}},
+	cartaDefinitions.EventType_CATALOG_FILE_INFO_REQUEST: {cartaDefinitions.EventType_CATALOG_FILE_INFO_RESPONSE, &cartaDefinitions.CatalogFileInfoResponse{}},
+	cartaDefinitions.EventType_OPEN_CATALOG_FILE:         {cartaDefinitions.EventType_OPEN_CATALOG_FILE_ACK, &cartaDefinitions.OpenCatalogFileAck{}},
+	cartaDefinitions.EventType_START_ANIMATION:           {cartaDefinitions.EventType_START_ANIMATION_ACK, &cartaDefinitions.StartAnimationAck{}},
+	cartaDefinitions.EventType_RESUME_SESSION:            {cartaDefinitions.EventType_RESUME_SESSION_ACK, &cartaDefinitions.ResumeSessionAck{}},
+	cartaDefinitions.EventType_MOMENT_REQUEST:            {cartaDefinitions.EventType_MOMENT_RESPONSE, &cartaDefinitions.MomentResponse{}},
+	cartaDefinitions.EventType_PV_REQUEST:                {cartaDefinitions.EventType_PV_RESPONSE, &cartaDefinitions.PvResponse{}},
+	cartaDefinitions.EventType_FITTING_REQUEST:           {cartaDefinitions.EventType_FITTING_RESPONSE, &cartaDefinitions.FittingResponse{}},
+	cartaDefinitions.EventType_REMOTE_FILE_REQUEST:       {cartaDefinitions.EventType_REMOTE_FILE_RESPONSE, &cartaDefinitions.RemoteFileResponse{}},
+}
+
+// reportDropped tells the client that its request never reached a backend,
+// with a failed reply if it is waiting for one.
+func (s *Session) reportDropped(eventType cartaDefinitions.EventType, requestId uint32, bytes []byte) {
+	text := fmt.Sprintf("A %v request was dropped because its backend is not keeping up.", eventType)
+	reply, ok := replies[eventType]
+	if !ok {
+		s.sendErrorToClient(text)
+		return
+	}
+	msg := reply.message.ProtoReflect().New()
+	fields := msg.Descriptor().Fields()
+	msg.Set(fields.ByName("message"), protoreflect.ValueOfString(text))
+	if field := fields.ByName("file_id"); field != nil {
+		if fileId, ok := cartaHelpers.ExtractFileIdFromBytes(eventType, bytes); ok {
+			msg.Set(field, protoreflect.ValueOfInt32(fileId))
+		}
+	}
+	s.sendAckToClient(msg.Interface(), reply.eventType, requestId)
 }
 
 func (s *Session) handleStatusMessage(_ cartaDefinitions.EventType, _ uint32, _ []byte) error {

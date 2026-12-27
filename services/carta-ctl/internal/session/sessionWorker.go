@@ -241,22 +241,25 @@ func (sw *SessionWorker) handleMessage(message []byte) {
 }
 
 // openFileAfterRegistration forwards the open request once the backend has
-// registered the viewer, or tells the client the file could not be opened if
-// the backend refused to register.
+// registered the viewer. If the backend refused to register or cannot take the
+// request, the client is told the file could not be opened, unless the worker
+// was closed meanwhile.
 func (sw *SessionWorker) openFileAfterRegistration(payload []byte) {
 	var ack cartaDefinitions.RegisterViewerAck
-	if err := proto.Unmarshal(payload, &ack); err != nil || !ack.GetSuccess() {
-		message := ack.GetMessage()
-		if err != nil {
-			message = "backend sent a malformed registration response"
-		}
-		slog.Error("Backend refused to register", "workerName", sw.name, "message", message)
-		sw.owner.dropWorker(sw)
-		sw.owner.sendAckToClient(&cartaDefinitions.OpenFileAck{Success: false, FileId: sw.fileRequest.GetFileId(), Message: message},
-			cartaDefinitions.EventType_OPEN_FILE_ACK, sw.requestId)
+	err := proto.Unmarshal(payload, &ack)
+	switch {
+	case err != nil:
+		err = errors.New("backend sent a malformed registration response")
+	case !ack.GetSuccess():
+		err = errors.New(ack.GetMessage())
+	default:
+		err = sw.proxyMessageToWorker(sw.fileRequest, cartaDefinitions.EventType_OPEN_FILE, sw.requestId)
+	}
+	if err == nil || sw.isDone() {
 		return
 	}
-	if err := sw.proxyMessageToWorker(sw.fileRequest, cartaDefinitions.EventType_OPEN_FILE, sw.requestId); err != nil {
-		slog.Error("Error proxying open file message to worker", "workerName", sw.name, "error", err)
-	}
+	slog.Error("Failed to open file on backend", "workerName", sw.name, "error", err)
+	sw.owner.dropWorker(sw)
+	sw.owner.sendAckToClient(&cartaDefinitions.OpenFileAck{Success: false, FileId: sw.fileRequest.GetFileId(), Message: err.Error()},
+		cartaDefinitions.EventType_OPEN_FILE_ACK, sw.requestId)
 }

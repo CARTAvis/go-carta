@@ -2,6 +2,9 @@ package session
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -9,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/CARTAvis/go-carta/pkg/cartaDefinitions"
+	"github.com/CARTAvis/go-carta/services/carta-ctl/internal/auth"
 	"github.com/CARTAvis/go-carta/services/carta-ctl/internal/cartaHelpers"
 )
 
@@ -309,4 +313,111 @@ func TestOpenFileAfterRegistration_SuccessSendsOpenFile(t *testing.T) {
 	w0.openFileAfterRegistration(marshal(t, &cartaDefinitions.RegisterViewerAck{Success: true}))
 
 	expectWorkerEvent(t, w0, cartaDefinitions.EventType_OPEN_FILE)
+}
+
+func TestOpenFileAfterRegistration_FullQueueReachesTheClient(t *testing.T) {
+	s := newSessionWithFiles(0)
+	w0, _ := s.getFileWorker(0)
+	for i := 0; i < cap(w0.sendChan); i++ {
+		w0.sendChan <- outbound{}
+	}
+
+	w0.openFileAfterRegistration(marshal(t, &cartaDefinitions.RegisterViewerAck{Success: true}))
+
+	if got := clientEvent(t, s); got != cartaDefinitions.EventType_OPEN_FILE_ACK {
+		t.Fatalf("expected an open file ack, got %v", got)
+	}
+	if !w0.isDone() {
+		t.Fatal("a backend that was never given its file should be shut down")
+	}
+}
+
+// fakeSpawner answers startup requests once finishStartup is closed, and
+// reports the ids of the backends it is asked to stop on stopped.
+type fakeSpawner struct {
+	startups      chan struct{}
+	finishStartup chan struct{}
+	stopped       chan string
+}
+
+func newFakeSpawner(t *testing.T, s *Session) *fakeSpawner {
+	t.Helper()
+	f := &fakeSpawner{startups: make(chan struct{}, 4), finishStartup: make(chan struct{}), stopped: make(chan string, 4)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /", func(w http.ResponseWriter, r *http.Request) {
+		f.startups <- struct{}{}
+		<-f.finishStartup
+		_, _ = w.Write([]byte(`{"port": 1, "address": "localhost", "workerId": "late"}`))
+	})
+	mux.HandleFunc("DELETE /worker/{id}", func(_ http.ResponseWriter, r *http.Request) {
+		f.stopped <- r.PathValue("id")
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	s.SpawnerAddress = server.URL
+	s.User = &auth.User{Username: "alice"}
+	return f
+}
+
+func (f *fakeSpawner) expectStopped(t *testing.T, want ...string) {
+	t.Helper()
+	var got []string
+	for range want {
+		select {
+		case id := <-f.stopped:
+			got = append(got, id)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("spawner was asked to stop %v, want %v", got, want)
+		}
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("spawner was asked to stop %v, want %v", got, want)
+	}
+}
+
+func TestTeardown_StopsBackendProcesses(t *testing.T) {
+	for name, tc := range map[string]struct {
+		teardown func(*Session)
+		want     []string
+	}{
+		"close one":  {func(s *Session) { closeFile(t, s, 0) }, []string{"file-0"}},
+		"close all":  {func(s *Session) { closeFile(t, s, -1) }, []string{"file-0", "file-1"}},
+		"disconnect": {(*Session).HandleDisconnect, []string{"file-0", "file-1", "shared"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSessionWithFiles(0, 1)
+			spawner := newFakeSpawner(t, s)
+			w0, _ := s.getFileWorker(0)
+			w1, _ := s.getFileWorker(1)
+			w0.claim("file-0")
+			w1.claim("file-1")
+			s.sharedWorker.claim("shared")
+
+			tc.teardown(s)
+
+			spawner.expectStopped(t, tc.want...)
+		})
+	}
+}
+
+func TestTeardown_StopsBackendThatStartsAfterwards(t *testing.T) {
+	for name, teardown := range map[string]func(*Session){
+		"close":      func(s *Session) { closeFile(t, s, 0) },
+		"disconnect": (*Session).HandleDisconnect,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSessionWithFiles()
+			spawner := newFakeSpawner(t, s)
+			if err := s.handleOpenFile(cartaDefinitions.EventType_OPEN_FILE, 1, marshal(t, &cartaDefinitions.OpenFile{FileId: 0})); err != nil {
+				t.Fatal(err)
+			}
+			<-spawner.startups
+
+			teardown(s)
+			close(spawner.finishStartup)
+
+			spawner.expectStopped(t, "late")
+		})
+	}
 }

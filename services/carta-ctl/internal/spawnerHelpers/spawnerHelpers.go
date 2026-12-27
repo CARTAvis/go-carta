@@ -12,9 +12,8 @@ import (
 	"github.com/CARTAvis/go-carta/pkg/shared"
 )
 
-// client bounds every call to the spawner so a stalled spawner cannot hang a
-// session's teardown. Starting a worker waits for the spawn and readiness
-// checks, so the bound is generous.
+// client bounds calls to the spawner so a stalled spawner cannot hang a
+// session's teardown. RequestWorkerStartup does not use it.
 var client = &http.Client{Timeout: 30 * time.Second}
 
 type ErrorResponse struct {
@@ -120,7 +119,9 @@ func RequestWorkerStartup(spawnerAddress string, username string) (WorkerInfo, e
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := client.Do(req)
+	// The spawner bounds the startup itself, with its configured timeout. Giving
+	// up before it does would lose the id needed to stop the backend.
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return WorkerInfo{}, err
 	}
