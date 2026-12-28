@@ -230,7 +230,7 @@ func (s *Session) HandleConnection() {
 	s.clientSendChan = make(chan outbound, 100)
 	go func() {
 		sendHandler(s.clientSendChan, s.Context.Done(), s.WebSocket, "client")
-		s.Cancel()
+		s.endSession()
 	}()
 }
 
