@@ -3,10 +3,15 @@ package processHelpers
 import (
 	"bytes"
 	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/CARTAvis/go-carta/pkg/config"
 )
@@ -72,5 +77,33 @@ func TestLineWriterBoundsUnfinishedLines(t *testing.T) {
 	}
 	if want := 2 * maxLineBytes / len(chunk) * len(chunk); written != want {
 		t.Fatalf("forwarded %d bytes, want %d", written, want)
+	}
+}
+
+// The controller waits for the spawner to answer, so a backend that accepts the
+// connection and then hangs must not hold the startup request open.
+func TestWorkerCheckGivesUpOnSilentBackend(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		<-release
+		_ = conn.Close()
+	}))
+	defer server.Close()
+	defer close(release)
+
+	done := make(chan error, 1)
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	go func() { done <- TestWorker(context.Background(), port, 200*time.Millisecond) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a backend that never answers must fail the check")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("check waited on a backend that never answers")
 	}
 }

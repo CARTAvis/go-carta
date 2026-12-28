@@ -7,9 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/CARTAvis/go-carta/pkg/shared"
 )
+
+// client bounds calls to the spawner so a stalled spawner cannot hang a
+// session's teardown. RequestWorkerStartup does not use it.
+var client = &http.Client{Timeout: 30 * time.Second}
 
 type ErrorResponse struct {
 	ErrorMessage string `json:"msg"`
@@ -37,7 +42,7 @@ func CountWorkers(spawnerAddress string) (int, error) {
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return -1, err
 	}
@@ -77,7 +82,7 @@ func GetWorkerStatus(workerId string, spawnerAddress string) (WorkerStatus, erro
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return WorkerStatus{}, err
 	}
@@ -114,6 +119,8 @@ func RequestWorkerStartup(spawnerAddress string, username string) (WorkerInfo, e
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 
+	// The spawner bounds the startup itself, with its configured timeout. Giving
+	// up before it does would lose the id needed to stop the backend.
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return WorkerInfo{}, err
@@ -151,7 +158,7 @@ func RequestWorkerShutdown(workerId string, spawnerAddress string) error {
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

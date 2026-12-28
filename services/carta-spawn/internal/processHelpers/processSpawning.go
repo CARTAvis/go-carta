@@ -315,6 +315,11 @@ func TestWorker(ctx context.Context, port int, timeoutDuration time.Duration) er
 	}
 	defer helpers.CloseOrLog(conn)
 
+	// The context only bounds the dial, so an unresponsive worker needs this too
+	if err := conn.SetReadDeadline(time.Now().Add(timeoutDuration)); err != nil {
+		return err
+	}
+
 	// Send a PING text message and wait for a PONG
 	err = conn.WriteMessage(websocket.TextMessage, []byte("PING"))
 	if err != nil {
