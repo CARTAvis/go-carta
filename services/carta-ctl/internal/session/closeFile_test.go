@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/CARTAvis/go-carta/pkg/cartaDefinitions"
@@ -420,4 +422,36 @@ func TestTeardown_StopsBackendThatStartsAfterwards(t *testing.T) {
 			spawner.expectStopped(t, "late")
 		})
 	}
+}
+
+// A client that can't be written to may still look connected to the read loop,
+// which is what runs HandleDisconnect.
+func TestHandleConnection_FailedSendStopsBackends(t *testing.T) {
+	s := newSessionWithFiles(0)
+	spawner := newFakeSpawner(t, s)
+	w0, _ := s.getFileWorker(0)
+	w0.claim("file-0")
+	s.sharedWorker.claim("shared")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		s.WebSocket = conn
+		_ = conn.SetWriteDeadline(time.Now().Add(-time.Second))
+		s.HandleConnection()
+		defer s.HandleDisconnect()
+		s.SendText("undeliverable")
+		_, _, _ = conn.ReadMessage()
+	}))
+	t.Cleanup(server.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	spawner.expectStopped(t, "file-0", "shared")
 }
